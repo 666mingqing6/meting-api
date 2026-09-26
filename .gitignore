@@ -1,0 +1,14 @@
+# 依赖
+node_modules/
+
+# Wrangler 本地缓存与状态（含账号 id 等信息，禁止入库）
+# 由 `wrangler deploy` / `wrangler dev` / `wrangler d1 execute --local` 自动生成
+.wrangler/
+.dev.vars
+.env
+.env.*
+
+# 日志与临时文件
+*.log
+tmp/
+.tmp*
