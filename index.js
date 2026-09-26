@@ -507,8 +507,14 @@ async function handleSearch(keyword, workerOrigin, limit = 30) {
 //    POST /auth/register     {username, password} -> {token}
 //    POST /auth/login        {username, password} -> {token}
 //    POST /auth/logout       (Bearer) -> 204
-//    GET  /user/playcounts   (Bearer) -> {counts}
-//    PUT  /user/playcounts   (Bearer) {counts} -> full replace
+//    GET  /user/playcounts        (Bearer) -> {counts}
+//    POST /user/playcounts/merge  (Bearer) {counts} -> 仅合并传入 key（UPSERT + MAX）★推荐
+//    PUT  /user/playcounts        (Bearer) {counts} -> full replace（保留兼容，前端已不用）
+//
+//  写入成本说明（免费配额按"写入行数"计费，写是瓶颈、读不是）：
+//    PUT  全量替换 = DELETE 全部 + INSERT 全部，一次同步写 ≈ 2N 行（N = 用户歌曲数，~300）
+//    merge 增量   = 变更几个 key 就写几行，一次同步写 ≈ 1~3 行
+//    两者相差约 200 倍，且 merge 取 max 天然幂等（可安全重试、无需上报前 GET 合并）
 // ============================================================
 
 const USER_CORS = {
@@ -519,6 +525,7 @@ const USER_CORS = {
 
 const SESSION_TTL = 90 * 24 * 3600; // 90 days
 const MAX_COUNT_ROWS = 3000;        // per user, guard against abuse
+const MAX_MERGE_KEYS = 500;         // per merge request, bounds rows written per call
 
 function userJson(obj, status = 200) {
   return new Response(JSON.stringify(obj), {
@@ -622,7 +629,7 @@ function validateCredentials(username, password) {
 }
 
 // Validate the {counts} payload: {songKey: integer}
-function sanitizeCounts(input) {
+function sanitizeCounts(input, maxRows = MAX_COUNT_ROWS) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) return null;
   const out = [];
   for (const key of Object.keys(input)) {
@@ -631,7 +638,7 @@ function sanitizeCounts(input) {
     if (typeof v !== 'number' || !Number.isInteger(v) || v < 0 || v > 999999) return null;
     out.push([key, v]);
   }
-  if (out.length > MAX_COUNT_ROWS) return null;
+  if (out.length > maxRows) return null;
   return out;
 }
 
@@ -730,7 +737,30 @@ async function handleUserApi(request, env, ctx) {
       return userJson({ counts, username: session.username });
     }
 
+    // ---- POST /user/playcounts/merge ----
+    // 增量合并：body {counts: {songKey: 本地绝对计数}}
+    // 只对传入的 key 做 UPSERT，取 max(云端, 客户端) —— 写行数 = 变更 key 数
+    // 语义：幂等（重试安全）+ 单调不减（多设备互不覆盖）+ 无需上报前 GET 合并
+    if (path === '/user/playcounts/merge' && request.method === 'POST') {
+      const session = await getSessionUser(db, request);
+      if (!session) return userJson({ error: 'unauthorized' }, 401);
+      const body = await request.json().catch(() => null);
+      const entries = sanitizeCounts(body && body.counts, MAX_MERGE_KEYS);
+      if (!entries) return userJson({ error: 'invalid counts payload' }, 400);
+      if (entries.length === 0) return userJson({ ok: true, saved: 0 });
+
+      const stmts = entries.map(([key, count]) =>
+        db.prepare(
+          'INSERT INTO play_counts (user_id, song_key, count) VALUES (?, ?, ?) ' +
+          'ON CONFLICT(user_id, song_key) DO UPDATE SET count = MAX(play_counts.count, excluded.count)'
+        ).bind(session.userId, key, count)
+      );
+      await db.batch(stmts);
+      return userJson({ ok: true, saved: entries.length });
+    }
+
     // ---- PUT /user/playcounts ----
+    // 全量替换（写放大 ~2N 行），仅为兼容旧客户端保留；前端已改用 /merge
     if (path === '/user/playcounts' && request.method === 'PUT') {
       const session = await getSessionUser(db, request);
       if (!session) return userJson({ error: 'unauthorized' }, 401);
@@ -769,7 +799,8 @@ export default {
     // because the legacy API only reacts to ?type= parameters.
     const path = url.pathname;
     if (path === '/auth/register' || path === '/auth/login' ||
-        path === '/auth/logout' || path === '/user/playcounts') {
+        path === '/auth/logout' || path === '/user/playcounts' ||
+        path === '/user/playcounts/merge') {
       return handleUserApi(request, env, ctx);
     }
 

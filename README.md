@@ -52,7 +52,26 @@ https://meting-api.646474.xyz/?server=netease&type=url&id=186016&format=json
 | `/auth/login` | POST | 登录 `{username, password}` → `{token}` |
 | `/auth/logout` | POST | 登出（Bearer），删除 session |
 | `/user/playcounts` | GET | 拉取全部播放计数（Bearer）→ `{counts}` |
-| `/user/playcounts` | PUT | 全量覆盖播放计数（Bearer）`{counts}`，幂等 |
+| `/user/playcounts/merge` | POST | **增量合并**（Bearer）`{counts}` → 仅对传入 key 做 `UPSERT ... count = MAX(云端, 客户端)`。**前端默认使用此接口** |
+| `/user/playcounts` | PUT | 全量覆盖播放计数（Bearer）`{counts}`，幂等。仅为兼容旧客户端保留 |
+
+### 写入配额说明（重要）
+
+D1 免费额度按 **写入行数** 计费，读几乎用不完，写是瓶颈。
+
+| 接口 | 一次同步的写入行数 |
+|------|-------------------|
+| `PUT /user/playcounts` | `DELETE 全部 + INSERT 全部` ≈ **2N 行**（N = 用户歌曲数，约 300 → 600 行） |
+| `POST /user/playcounts/merge` | 变更几个 key 就写几行 ≈ **1~3 行** |
+
+两者相差约 200 倍。实测（10 用户 × 30 首/天）：PUT 方案 **18 万行/天**（超出免费额度），
+merge 方案 **300 行/天**。
+
+`merge` 的 `MAX` 语义还带来两个好处：
+1. **幂等** → 可安全重试，无需"上报前先 GET 合并"
+2. **单调不减** → 多设备并发上报互不覆盖（PUT 全量替换会互相覆盖）
+
+单次 merge 请求的 key 数上限 `MAX_MERGE_KEYS = 500`（超出返回 400，客户端自动分片）。
 
 鉴权：`Authorization: Bearer <token>`，token 有效期 90 天。
 
